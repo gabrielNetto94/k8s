@@ -1,0 +1,54 @@
+# =============================================================================
+# PersistentVolume (PV) e PersistentVolumeClaim (PVC) para PostgreSQL
+# =============================================================================
+#
+# PROBLEMA QUE RESOLVE:
+#   Containers são efêmeros. Quando um Pod morre, seus dados morrem junto.
+#   Para bancos de dados, precisamos que os dados sobrevivam a reinicializações.
+#
+# CONCEITOS:
+#   - PersistentVolume (PV): um "disco" disponível no cluster.
+#     É como um HD externo que o administrador provisiona.
+#
+#   - PersistentVolumeClaim (PVC): um "pedido" de armazenamento feito pelo Pod.
+#     É como dizer: "preciso de 1GB de espaço".
+#     O Kubernetes encontra um PV compatível e faz o "bind".
+#
+# ANALOGIA:
+#   PV = vaga de estacionamento disponível
+#   PVC = ticket pedindo uma vaga
+#   O Kubernetes faz o match entre ticket e vaga.
+#
+# QUANDO USAR?
+#   - Bancos de dados (PostgreSQL, MySQL, MongoDB)
+#   - Sistemas de arquivos compartilhados
+#   - Qualquer dado que precisa persistir entre reinicializações
+#
+# NO MINIKUBE:
+#   O Minikube cria PVs automaticamente usando o StorageClass "standard".
+#   Isso significa que podemos usar só o PVC e o PV é criado automaticamente.
+#   Em produção (AWS, GCP), você configuraria StorageClasses específicos.
+# =============================================================================
+
+# --- PersistentVolumeClaim ---
+# Em ambiente Minikube/Kind com StorageClass "standard", o PV é criado
+# automaticamente (dynamic provisioning). Não precisamos criar o PV manualmente.
+apiVersion: v1                        # Versão da API
+kind: PersistentVolumeClaim           # Tipo: PVC
+metadata:
+  name: postgres-pvc                  # Nome do PVC (referenciado pelo Deployment)
+  namespace: todo-app                 # Mesmo namespace dos Pods que vão usar
+  labels:
+    app: todo
+    component: database
+spec:
+  accessModes:
+    - ReadWriteOnce                   # RWO: apenas UM nó pode montar para escrita
+                                      # Outros modos:
+                                      # - ReadOnlyMany (ROX): vários nós leem
+                                      # - ReadWriteMany (RWX): vários nós escrevem
+  resources:
+    requests:
+      storage: 1Gi                    # Tamanho solicitado: 1 Gigabyte
+  # storageClassName: standard        # Opcional no Minikube (é o padrão)
+                                      # Em produção: gp3, premium-rwo, etc.

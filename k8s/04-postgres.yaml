@@ -1,0 +1,161 @@
+# =============================================================================
+# Deployment + Service: PostgreSQL
+# =============================================================================
+#
+# DEPLOYMENT — O que é?
+#   Um Deployment gerencia a criação e atualização de Pods.
+#   Ele garante que o número desejado de réplicas esteja sempre rodando.
+#   Se um Pod morre, o Deployment cria outro automaticamente.
+#
+#   Hierarquia: Deployment → cria → ReplicaSet → cria → Pod(s)
+#
+#   - Pod: a menor unidade executável (1+ containers)
+#   - ReplicaSet: garante N réplicas de um Pod
+#   - Deployment: gerencia ReplicaSets e permite rolling updates
+#
+# POR QUE NÃO CRIAR PODS DIRETAMENTE?
+#   Pods sozinhos não se recuperam de falhas. Se o nó cai, o Pod morre.
+#   O Deployment detecta e recria automaticamente.
+#
+# SERVICE — O que é?
+#   Pods recebem IPs dinâmicos (mudam a cada reinicialização).
+#   Um Service cria um "endereço fixo" (DNS + IP estável) para acessar os Pods.
+#
+#   Tipos de Service:
+#   - ClusterIP (padrão): acessível APENAS dentro do cluster.
+#     → Perfeito para banco de dados, cache, serviços internos.
+#   - NodePort: expõe numa porta fixa em cada nó (30000-32767).
+#     → Útil para testes rápidos, mas NÃO use em produção.
+#   - LoadBalancer: provisiona um balanceador externo (AWS ELB, GCP LB).
+#     → Usado em produção para expor serviços ao mundo.
+#
+#   Para o PostgreSQL usamos ClusterIP porque nenhum usuário externo
+#   acessa o banco diretamente — apenas o backend.
+# =============================================================================
+
+# --- Deployment do PostgreSQL ---
+apiVersion: apps/v1                       # API para Deployments
+kind: Deployment                          # Tipo: Deployment
+metadata:
+  name: postgres                          # Nome do Deployment
+  namespace: todo-app                     # Namespace
+  labels:                                 # Labels do próprio Deployment
+    app: todo                             # Pertence ao app "todo"
+    component: database                   # É o componente "database"
+spec:
+  replicas: 1                             # Apenas 1 réplica (banco de dados não
+                                          # escala horizontalmente com facilidade)
+  selector:                               # SELECTOR: como o Deployment encontra
+    matchLabels:                          # seus Pods. Deve bater com template.labels
+      app: todo
+      component: database
+
+  template:                               # TEMPLATE: modelo do Pod a ser criado
+    metadata:
+      labels:                             # Labels do Pod (devem bater com selector)
+        app: todo
+        component: database
+    spec:
+      containers:                         # Lista de containers no Pod
+        - name: postgres                  # Nome do container
+          image: postgres:16-alpine       # Imagem Docker
+          ports:
+            - containerPort: 5432         # Porta que o container expõe
+              name: pg-port               # Nome da porta (documentação)
+
+          # --- Variáveis de ambiente ---
+          # Misturamos ConfigMap (não-sensível) e Secret (sensível)
+          env:
+            - name: POSTGRES_DB           # Nome da variável no container
+              valueFrom:
+                configMapKeyRef:          # Busca do ConfigMap
+                  name: todo-config       # Nome do ConfigMap
+                  key: DB_NAME            # Chave dentro do ConfigMap
+
+            - name: POSTGRES_USER
+              valueFrom:
+                secretKeyRef:             # Busca do Secret
+                  name: todo-secret       # Nome do Secret
+                  key: DB_USER            # Chave dentro do Secret
+
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: todo-secret
+                  key: DB_PASSWORD
+
+          # --- Volume: onde o PostgreSQL armazena dados ---
+          volumeMounts:
+            - name: postgres-storage      # Nome do volume (definido abaixo)
+              mountPath: /var/lib/postgresql/data  # Caminho DENTRO do container
+
+          # --- Resource Requests e Limits ---
+          # Requests: mínimo garantido de recursos
+          # Limits: máximo que o container pode usar
+          #
+          # POR QUE?
+          #   Sem limits, um container pode consumir TODA a CPU/memória do nó
+          #   e derrubar outros Pods. Requests ajudam o scheduler a decidir
+          #   em qual nó colocar o Pod.
+          resources:
+            requests:                     # Mínimo garantido
+              memory: "128Mi"             # 128 Megabytes de RAM
+              cpu: "100m"                 # 100 milicores = 0.1 CPU
+            limits:                       # Máximo permitido
+              memory: "256Mi"             # 256 Megabytes de RAM
+              cpu: "250m"                 # 250 milicores = 0.25 CPU
+
+          # --- Health Checks ---
+          # Liveness Probe: "o processo está vivo?"
+          #   Se falhar N vezes, o K8s REINICIA o container.
+          livenessProbe:
+            exec:
+              command:
+                - pg_isready              # Comando que verifica se o PG aceita conexões
+                - -U
+                - postgres
+            initialDelaySeconds: 30       # Espera 30s antes da primeira verificação
+            periodSeconds: 10             # Verifica a cada 10 segundos
+            failureThreshold: 3           # Reinicia após 3 falhas consecutivas
+
+          # Readiness Probe: "o serviço está pronto para receber tráfego?"
+          #   Se falhar, o K8s REMOVE o Pod do Service (para de enviar tráfego).
+          #   Diferente do liveness: não reinicia, só para de enviar requests.
+          readinessProbe:
+            exec:
+              command:
+                - pg_isready
+                - -U
+                - postgres
+            initialDelaySeconds: 5        # Espera 5s (menos que liveness)
+            periodSeconds: 5              # Verifica mais frequentemente
+
+      # --- Volumes ---
+      volumes:
+        - name: postgres-storage          # Nome referenciado em volumeMounts
+          persistentVolumeClaim:
+            claimName: postgres-pvc       # Nome do PVC criado anteriormente
+
+---
+
+# --- Service do PostgreSQL ---
+apiVersion: v1                            # Versão da API para Services
+kind: Service                             # Tipo: Service
+metadata:
+  name: postgres-service                  # Este é o DNS interno!
+                                          # Outros Pods acessam como: postgres-service:5432
+  namespace: todo-app
+  labels:
+    app: todo
+    component: database
+spec:
+  type: ClusterIP                         # ClusterIP: acessível APENAS dentro do cluster
+                                          # Perfeito para banco de dados
+  selector:                               # SELECTOR: quais Pods recebem tráfego
+    app: todo                             # Pods com estas labels
+    component: database                   # receberão as conexões
+  ports:
+    - port: 5432                          # Porta do Service (o que outros Pods usam)
+      targetPort: 5432                    # Porta do container (onde o PG escuta)
+      protocol: TCP
+      name: pg-port

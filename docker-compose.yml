@@ -1,0 +1,83 @@
+# =============================================================================
+# Docker Compose — Todo List (4 serviços)
+#
+# Usado para testar toda a aplicação localmente ANTES de migrar para Kubernetes.
+# Cada serviço simula o que será um Pod/Deployment no K8s.
+# =============================================================================
+
+services:
+  # ---------------------------------------------------------------------------
+  # PostgreSQL — Banco de dados principal
+  # No K8s: será um Deployment + PersistentVolume + Service ClusterIP
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: postgres:16-alpine
+    container_name: todo-postgres
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: tododb
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # ---------------------------------------------------------------------------
+  # Redis — Cache para listagem de tarefas
+  # No K8s: será um Deployment + Service ClusterIP
+  # ---------------------------------------------------------------------------
+  redis:
+    image: redis:7-alpine
+    container_name: todo-redis
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # ---------------------------------------------------------------------------
+  # Backend — API Go
+  # No K8s: será um Deployment com múltiplas réplicas + Service ClusterIP
+  # ---------------------------------------------------------------------------
+  backend:
+    build: ./backend
+    container_name: todo-backend
+    environment:
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_USER: postgres
+      DB_PASSWORD: postgres
+      DB_NAME: tododb
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      SERVER_PORT: "8080"
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # ---------------------------------------------------------------------------
+  # Frontend — React + Nginx
+  # No K8s: será um Deployment + Service + Ingress
+  # ---------------------------------------------------------------------------
+  frontend:
+    build: ./frontend
+    container_name: todo-frontend
+    ports:
+      - "3000:80"
+    depends_on:
+      - backend
+
+# Volume nomeado para persistir dados do PostgreSQL
+volumes:
+  pgdata:

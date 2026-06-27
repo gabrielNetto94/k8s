@@ -1,0 +1,33 @@
+# =============================================================================
+# ConfigMap: todo-config
+# =============================================================================
+# Um ConfigMap armazena configurações NÃO-SENSÍVEIS em pares chave-valor.
+# Os Pods leem essas configurações como variáveis de ambiente ou arquivos montados.
+#
+# POR QUE EXISTE?
+#   Separar configuração do código. Você pode mudar o host do banco de dados
+#   sem rebuildar a imagem Docker.
+#
+# QUANDO USAR?
+#   - Hosts, portas, nomes de banco de dados, feature flags.
+#   - Qualquer configuração que NÃO seja secreta.
+#
+# QUANDO NÃO USAR?
+#   - Senhas, tokens, chaves de API → use Secrets.
+# =============================================================================
+apiVersion: v1                  # Versão da API
+kind: ConfigMap                 # Tipo: ConfigMap
+metadata:
+  name: todo-config             # Nome do ConfigMap (referenciado pelos Pods)
+  namespace: todo-app           # Namespace onde este recurso vive
+  labels:
+    app: todo
+    component: config           # Label para identificar que é configuração
+data:
+  # Cada entrada é uma variável de configuração
+  DB_HOST: "postgres-service"   # Nome do Service do PostgreSQL no K8s
+  DB_PORT: "5432"               # Porta padrão do PostgreSQL
+  DB_NAME: "tododb"             # Nome do banco de dados
+  REDIS_HOST: "redis-service"   # Nome do Service do Redis no K8s
+  REDIS_PORT: "6379"            # Porta padrão do Redis
+  SERVER_PORT: "8080"           # Porta do servidor Go

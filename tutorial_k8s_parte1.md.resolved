@@ -1,0 +1,550 @@
+# 🚀 Kubernetes na Prática: Todo List Completa
+
+> Tutorial prático para aprender Kubernetes do zero, usando uma aplicação real com Go, React, PostgreSQL e Redis.
+
+---
+
+## Índice
+
+1. [Arquitetura da Aplicação](#1-arquitetura-da-aplicação)
+2. [Configuração do Ambiente](#2-configuração-do-ambiente)
+3. [Estrutura dos Projetos](#3-estrutura-dos-projetos)
+4. [Backend Go](#4-backend-go)
+5. [Frontend React](#5-frontend-react)
+6. [Docker Compose — Teste Local](#6-docker-compose--teste-local)
+7. [Conceitos Fundamentais do Kubernetes](#7-conceitos-fundamentais-do-kubernetes)
+
+> [!NOTE]
+> Veja a **Parte 2** para: Migração para Kubernetes, Manifests detalhados, kubectl, Operações e Troubleshooting.
+
+---
+
+## 1. Arquitetura da Aplicação
+
+### Diagrama Geral
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│                     CLUSTER KUBERNETES                          │
+│                                                                 │
+│  ┌──────────┐    ┌──────────────┐    ┌───────────────────────┐  │
+│  │ INGRESS  │───▶│   FRONTEND   │    │      BACKEND          │  │
+│  │          │    │  React+Nginx │───▶│      Go API           │  │
+│  │ todo.    │    │  (2 réplicas)│    │   (2 réplicas)        │  │
+│  │ local    │    └──────────────┘    └───────┬───────┬───────┘  │
+│  └──────────┘                               │       │          │
+│                                             │       │          │
+│                                    ┌────────▼──┐ ┌──▼────────┐ │
+│                                    │ POSTGRESQL │ │   REDIS   │ │
+│                                    │ (1 réplica)│ │(1 réplica)│ │
+│                                    │    + PVC   │ │  (cache)  │ │
+│                                    └───────────┘ └───────────┘  │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+### Fluxo de uma Requisição
+
+```
+Usuário → Ingress → Frontend (Nginx) → Backend (Go) → PostgreSQL
+                                                    ↘ Redis (cache)
+```
+
+1. O **usuário** acessa `todo.local` no navegador
+2. O **Ingress** recebe a requisição e roteia para o **Service do Frontend**
+3. O **Nginx** serve o HTML/CSS/JS do React
+4. O React faz chamadas `/api/*` que o **Nginx proxeia** para o **Service do Backend**
+5. O **Backend Go** verifica o **Redis** (cache). Se encontrar, retorna direto
+6. Se não houver cache, consulta o **PostgreSQL**, salva no cache e retorna
+
+### Por que 4 serviços?
+
+| Serviço    | Papel                    | Stateless? | Escalável? |
+|------------|--------------------------|:----------:|:----------:|
+| Frontend   | Interface do usuário     | ✅         | ✅ Sim     |
+| Backend    | API REST e regras de negócio | ✅     | ✅ Sim     |
+| Redis      | Cache de leitura         | ❌         | ⚠️ Com limitações |
+| PostgreSQL | Persistência de dados    | ❌         | ⚠️ Complexo |
+
+> [!IMPORTANT]
+> Serviços **stateless** (sem estado local) escalam horizontalmente com facilidade — basta adicionar réplicas. Serviços **stateful** (com dados) precisam de estratégias especiais (PersistentVolumes, replicação de dados, etc.).
+
+---
+
+## 2. Configuração do Ambiente
+
+### Pré-requisitos
+
+```bash
+# Verifique se você tem Docker instalado
+docker --version   # Docker 20+ recomendado
+
+# Verifique se tem Go instalado
+go version          # Go 1.22+ recomendado
+```
+
+### Instalando o Minikube
+
+O **Minikube** cria um cluster Kubernetes local em uma VM ou container Docker.
+
+```bash
+# Linux — download do binário
+curl -LO https://storage.googleapis.com/minikube/releases/latest/minikube-linux-amd64
+sudo install minikube-linux-amd64 /usr/local/bin/minikube
+rm minikube-linux-amd64
+
+# Verifique a instalação
+minikube version
+```
+
+### Instalando o kubectl
+
+O **kubectl** é a ferramenta de linha de comando para interagir com o Kubernetes.
+
+```bash
+# Linux
+curl -LO "https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
+sudo install kubectl /usr/local/bin/kubectl
+rm kubectl
+
+# Verifique
+kubectl version --client
+```
+
+### Iniciando o Cluster Minikube
+
+```bash
+# Inicia o cluster com driver Docker (mais leve que VM)
+minikube start --driver=docker --cpus=2 --memory=4096
+
+# Resultado esperado:
+# 😄  minikube v1.xx.x on Ubuntu
+# ✨  Using the docker driver
+# 🐳  Preparing Kubernetes v1.xx.x on Docker
+# 🔎  Verifying Kubernetes components...
+# 🌟  Enabled addons: storage-provisioner, default-storageclass
+# 🏄  Done! kubectl is now configured to use "minikube" cluster
+```
+
+### Por que Minikube e não Kind?
+
+| Aspecto           | Minikube             | Kind                   |
+|-------------------|----------------------|------------------------|
+| Velocidade        | ⚡ Médio              | ⚡ Rápido              |
+| Addons (Ingress)  | ✅ `minikube addons`  | ❌ Manual              |
+| Dashboard         | ✅ Integrado          | ❌ Manual              |
+| Multi-nó          | ✅ Suporta            | ✅ Suporta             |
+| Uso de recursos   | Maior                | Menor                  |
+
+> **Escolhemos Minikube** pela facilidade de habilitar Ingress e Dashboard com um comando.
+
+---
+
+## 3. Estrutura dos Projetos
+
+```
+k8s/
+├── backend/                 # API Go
+│   ├── main.go              # Código da API (único arquivo)
+│   ├── go.mod               # Dependências Go
+│   ├── go.sum               # Checksums das dependências
+│   └── Dockerfile           # Build multi-stage
+│
+├── frontend/                # React + Nginx
+│   ├── src/
+│   │   ├── main.jsx         # Entry point React
+│   │   ├── App.jsx          # Componente principal
+│   │   └── index.css        # Estilos
+│   ├── index.html           # HTML base
+│   ├── package.json         # Dependências Node
+│   ├── vite.config.js       # Configuração Vite
+│   ├── nginx.conf           # Config Nginx (Docker Compose)
+│   └── Dockerfile           # Build multi-stage
+│
+├── k8s/                     # Manifests Kubernetes
+│   ├── 00-namespace.yaml    # Namespace isolado
+│   ├── 01-configmap.yaml    # Configurações não-sensíveis
+│   ├── 02-secret.yaml       # Dados sensíveis (senhas)
+│   ├── 03-postgres-pvc.yaml # Volume persistente
+│   ├── 04-postgres.yaml     # Deployment + Service do PostgreSQL
+│   ├── 05-redis.yaml        # Deployment + Service do Redis
+│   ├── 06-backend.yaml      # Deployment + Service do Backend
+│   ├── 07-frontend-nginx-config.yaml  # ConfigMap do Nginx para K8s
+│   ├── 08-frontend.yaml     # Deployment + Service do Frontend
+│   └── 09-ingress.yaml      # Ingress para acesso externo
+│
+└── docker-compose.yml       # Para teste local antes do K8s
+```
+
+---
+
+## 4. Backend Go
+
+O backend é uma API REST simples com 4 endpoints. O arquivo completo está em [main.go](file:///home/gabriel/Desktop/k8s/backend/main.go).
+
+### Endpoints
+
+| Método | Rota            | Ação                  |
+|--------|-----------------|------------------------|
+| GET    | `/api/todos`    | Lista todas as tarefas |
+| POST   | `/api/todos`    | Cria uma tarefa        |
+| PUT    | `/api/todos/:id`| Marca como concluída   |
+| DELETE | `/api/todos/:id`| Remove a tarefa        |
+| GET    | `/healthz`      | Liveness probe (K8s)   |
+| GET    | `/readyz`       | Readiness probe (K8s)  |
+
+### Pontos importantes para Kubernetes
+
+1. **Configuração via variáveis de ambiente** — o código usa `os.LookupEnv()`. No K8s, os valores vêm de ConfigMaps e Secrets.
+
+2. **Health checks dedicados**:
+   - `/healthz` → Liveness: "o processo está vivo?" (retorna 200 sempre)
+   - `/readyz` → Readiness: "o serviço consegue atender?" (verifica DB + Redis)
+
+3. **Retry na conexão** — o backend tenta conectar ao DB/Redis por 30 tentativas. Essencial porque no K8s os serviços podem iniciar em ordem diferente.
+
+4. **Cache com invalidação** — ao criar/atualizar/deletar, o cache é limpo (`rdb.Del`). A listagem cacheia por 30 segundos.
+
+---
+
+## 5. Frontend React
+
+O frontend é um componente React simples em [App.jsx](file:///home/gabriel/Desktop/k8s/frontend/src/App.jsx) que consome a API.
+
+### Como funciona no Kubernetes?
+
+1. **Build time**: `npm run build` gera arquivos estáticos em `dist/`
+2. **Runtime**: Nginx serve os arquivos estáticos e proxeia `/api/*` para o backend
+3. A configuração do Nginx em [nginx.conf](file:///home/gabriel/Desktop/k8s/frontend/nginx.conf) define esse proxy
+
+```
+┌─────────────────────────────────────────────┐
+│            POD do Frontend                  │
+│  ┌────────────────────────────────────────┐ │
+│  │              NGINX                     │ │
+│  │  /          → serve HTML/CSS/JS        │ │
+│  │  /api/*     → proxy → backend-service  │ │
+│  └────────────────────────────────────────┘ │
+└─────────────────────────────────────────────┘
+```
+
+---
+
+## 6. Docker Compose — Teste Local
+
+Antes de migrar para Kubernetes, validamos tudo com Docker Compose.
+
+Veja o arquivo completo: [docker-compose.yml](file:///home/gabriel/Desktop/k8s/docker-compose.yml)
+
+### Executando
+
+```bash
+# Na raiz do projeto (k8s/)
+cd /home/gabriel/Desktop/k8s
+
+# Build e inicia todos os serviços
+docker compose up --build
+
+# Resultado esperado:
+# todo-postgres  | database system is ready to accept connections
+# todo-redis     | Ready to accept connections
+# todo-backend   | ✅ Conectado ao PostgreSQL
+# todo-backend   | ✅ Conectado ao Redis
+# todo-backend   | 🚀 Servidor rodando na porta 8080
+# todo-frontend  | nginx: ready
+
+# Acesse: http://localhost:3000
+```
+
+### Teste rápido via curl
+
+```bash
+# Criar tarefa
+curl -X POST http://localhost:8080/api/todos \
+  -H "Content-Type: application/json" \
+  -d '{"title": "Aprender Kubernetes"}'
+
+# Listar tarefas
+curl http://localhost:8080/api/todos
+
+# Marcar como concluída (substitua o ID)
+curl -X PUT http://localhost:8080/api/todos/1 \
+  -H "Content-Type: application/json" \
+  -d '{"completed": true}'
+
+# Deletar
+curl -X DELETE http://localhost:8080/api/todos/1
+```
+
+### Parando
+
+```bash
+# Para e remove containers + volumes
+docker compose down -v
+```
+
+> [!TIP]
+> Se tudo funcionar no Docker Compose, a migração para K8s será suave. Os mesmos containers, apenas orquestrados de forma diferente.
+
+---
+
+## 7. Conceitos Fundamentais do Kubernetes
+
+Antes de aplicar os manifests, vamos entender CADA conceito que usaremos.
+
+### 7.1 O que é Kubernetes?
+
+Kubernetes (K8s) é um **orquestrador de containers**. Se o Docker é o "motor" que roda containers, o Kubernetes é o "maestro" que decide:
+
+- **Onde** cada container roda (qual máquina)
+- **Quantas** cópias existem
+- **O que fazer** se um container morrer
+- **Como** atualizar sem downtime
+- **Como** os containers se comunicam
+
+```
+SEM KUBERNETES                    COM KUBERNETES
+                                 
+Servidor 1: docker run app       ┌─────────────────────┐
+Servidor 2: docker run app       │  Kubernetes decide:  │
+Servidor 3: docker run db        │  - onde rodar        │
+                                 │  - quantas cópias    │
+Se cai? Você conserta manual.    │  - auto-recuperação  │
+                                 │  - networking        │
+                                 │  - storage           │
+                                 └─────────────────────┘
+```
+
+### 7.2 Pods
+
+```
+┌─────────────────────────────────────────┐
+│                POD                      │
+│  ┌─────────────┐  ┌─────────────┐      │
+│  │ Container 1 │  │ Container 2 │      │
+│  │  (app)      │  │  (sidecar)  │      │
+│  └─────────────┘  └─────────────┘      │
+│                                         │
+│  IP: 10.244.0.5                         │
+│  Compartilham: rede, volumes            │
+└─────────────────────────────────────────┘
+```
+
+**O que é?** A menor unidade executável no K8s. Um Pod contém 1 ou mais containers que compartilham rede e storage.
+
+**Por que existe?** Porque alguns containers precisam trabalhar juntos (ex: app + log collector). O Pod agrupa eles.
+
+**Quando usar direto?** Quase nunca. Use Deployments que gerenciam Pods automaticamente.
+
+### 7.3 ReplicaSets
+
+```
+┌─────────────────────────────────────────┐
+│             REPLICASET                  │
+│         "Quero 3 réplicas"              │
+│                                         │
+│   ┌─────┐   ┌─────┐   ┌─────┐         │
+│   │Pod 1│   │Pod 2│   │Pod 3│         │
+│   └─────┘   └─────┘   └─────┘         │
+│                                         │
+│   Se Pod 2 morre → cria Pod 4          │
+└─────────────────────────────────────────┘
+```
+
+**O que é?** Garante que N réplicas de um Pod estejam sempre rodando.
+
+**Por que existe?** Para alta disponibilidade e auto-recuperação.
+
+**Quando usar direto?** Nunca. Use Deployments (que criam ReplicaSets internamente).
+
+### 7.4 Deployments
+
+```
+┌──────────────────────────────────────────────────┐
+│                  DEPLOYMENT                       │
+│              "backend v2"                        │
+│                                                   │
+│   ┌─────────────────────┐  ┌──────────────────┐  │
+│   │ ReplicaSet (v1) ─old│  │ ReplicaSet (v2)  │  │
+│   │  Pod 1 (removendo)  │  │  Pod 1 ✅        │  │
+│   │                     │  │  Pod 2 ✅        │  │
+│   └─────────────────────┘  └──────────────────┘  │
+│                                                   │
+│   Rolling Update: v1 → v2 sem downtime           │
+└──────────────────────────────────────────────────┘
+```
+
+**O que é?** Gerencia ReplicaSets e permite atualizações declarativas (rolling updates, rollbacks).
+
+**Por que existe?** Para atualizar aplicações sem downtime e poder voltar atrás se algo der errado.
+
+**Quando usar?** Para TODA aplicação stateless (backend, frontend, workers).
+
+### 7.5 Services
+
+```
+                    ┌──────────────┐
+                    │   Service    │
+                    │ ClusterIP    │
+                    │ 10.96.0.10   │
+                    │ :8080        │
+                    └──────┬───────┘
+                           │
+              ┌────────────┼────────────┐
+              ▼            ▼            ▼
+         ┌────────┐  ┌────────┐  ┌────────┐
+         │ Pod 1  │  │ Pod 2  │  │ Pod 3  │
+         │10.244. │  │10.244. │  │10.244. │
+         │ 0.5    │  │ 0.6    │  │ 0.7    │
+         └────────┘  └────────┘  └────────┘
+```
+
+**O que é?** Um "endereço fixo" (DNS + IP virtual) que roteia tráfego para um conjunto de Pods.
+
+**Por que existe?** Pods recebem IPs dinâmicos que mudam a cada reinício. O Service dá um nome DNS estável.
+
+**Tipos e quando usar cada um:**
+
+| Tipo          | Acesso               | Uso                                    |
+|---------------|----------------------|----------------------------------------|
+| **ClusterIP** | Só dentro do cluster | DB, cache, microserviços internos      |
+| **NodePort**  | IP-do-nó:porta       | Testes locais, desenvolvimento         |
+| **LoadBalancer** | IP externo público | Produção na nuvem (AWS, GCP, Azure)    |
+
+### 7.6 ConfigMaps e Secrets
+
+```
+┌──────────────┐     ┌──────────────┐
+│  ConfigMap   │     │    Secret    │
+│              │     │              │
+│ DB_HOST=pg   │     │ DB_PASS=***  │
+│ DB_PORT=5432 │     │ DB_USER=***  │
+│ REDIS_HOST=rd│     │              │
+└──────┬───────┘     └──────┬───────┘
+       │                     │
+       └──────────┬──────────┘
+                  ▼
+            ┌──────────┐
+            │   Pod    │
+            │ env vars │
+            └──────────┘
+```
+
+- **ConfigMap**: dados não-sensíveis (hosts, portas, feature flags)
+- **Secret**: dados sensíveis (senhas, tokens, certificados)
+
+### 7.7 Volumes e PersistentVolumes
+
+```
+Pod morre → dados perdidos (ephemeral storage)
+
+Com PV + PVC:
+                    ┌──────────┐
+                    │   PVC    │──── "Preciso de 1Gi"
+                    └──────────┘
+                         │
+                         ▼ (bind)
+                    ┌──────────┐
+                    │    PV    │──── Disco real (1Gi)
+                    └──────────┘
+                         │
+         Pod morre ──────┘──── dados sobrevivem!
+         Pod novo ───────┘──── monta o mesmo disco
+```
+
+### 7.8 Labels e Selectors
+
+**Labels** são etiquetas (chave: valor) coladas nos recursos. **Selectors** filtram recursos por suas labels.
+
+```yaml
+# Labels no Pod
+metadata:
+  labels:
+    app: todo            # "Este Pod pertence ao app todo"
+    component: backend   # "Este Pod é o backend"
+
+# Selector no Service
+spec:
+  selector:
+    app: todo            # "Envie tráfego para Pods com app=todo"
+    component: backend   # "E component=backend"
+```
+
+É assim que o Service sabe para quais Pods enviar tráfego.
+
+### 7.9 Namespaces
+
+```
+┌─────────────── Cluster ───────────────────┐
+│                                           │
+│  ┌─ Namespace: todo-app ──┐               │
+│  │  Pod, Service, Deploy  │               │
+│  └────────────────────────┘               │
+│                                           │
+│  ┌─ Namespace: payments ──┐               │
+│  │  Pod, Service, Deploy  │               │
+│  └────────────────────────┘               │
+│                                           │
+│  ┌─ Namespace: kube-system ┐              │
+│  │  CoreDNS, kube-proxy    │              │
+│  └─────────────────────────┘              │
+└───────────────────────────────────────────┘
+```
+
+Isolam recursos. Permitem ter um `backend` no namespace `todo-app` e outro `backend` no namespace `payments` sem conflito.
+
+### 7.10 Ingress
+
+```
+                    Internet
+                       │
+                ┌──────▼──────┐
+                │   Ingress   │
+                │ Controller  │
+                └──────┬──────┘
+                       │
+          ┌────────────┼────────────┐
+          ▼                         ▼
+    todo.local/            shop.local/
+    ┌──────────┐          ┌──────────┐
+    │ frontend │          │  shop    │
+    │ service  │          │ service  │
+    └──────────┘          └──────────┘
+```
+
+Um "roteador HTTP" na borda do cluster. Roteia por domínio e/ou path.
+
+### 7.11 Resource Requests e Limits
+
+```
+┌─────────────────────────────────────┐
+│              NÓ (4 CPU, 8Gi RAM)    │
+│                                     │
+│  Pod A: request 0.5 CPU, 256Mi      │
+│         limit   1.0 CPU, 512Mi      │
+│                                     │
+│  Pod B: request 0.5 CPU, 256Mi      │
+│         limit   1.0 CPU, 512Mi      │
+│                                     │
+│  Livre: 3.0 CPU, 7.5Gi RAM         │
+└─────────────────────────────────────┘
+```
+
+- **Request**: o mínimo garantido. O scheduler usa para decidir onde colocar o Pod.
+- **Limit**: o máximo. Se ultrapassar memória → OOMKilled. Se ultrapassar CPU → throttled.
+
+### 7.12 Health Checks (Probes)
+
+| Probe      | Pergunta                        | Se falha...                  |
+|------------|---------------------------------|------------------------------|
+| **Liveness** | "O processo está vivo?"       | K8s **reinicia** o container |
+| **Readiness**| "Pode receber tráfego?"       | K8s **remove** do Service    |
+| Startup    | "Já terminou de iniciar?"       | Não verifica liveness ainda  |
+
+Tipos de verificação:
+- `httpGet`: faz GET numa URL e espera 2xx
+- `exec`: executa um comando e espera exit code 0
+- `tcpSocket`: tenta abrir uma conexão TCP
+
+---
+
+Veja a **Parte 2** para a migração completa para Kubernetes e operações do dia a dia.

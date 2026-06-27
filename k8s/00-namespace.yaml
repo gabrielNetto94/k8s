@@ -1,0 +1,23 @@
+# =============================================================================
+# Namespace: todo-app
+# =============================================================================
+# Um Namespace é como uma "pasta" dentro do cluster Kubernetes.
+# Ele isola recursos (Pods, Services, etc.) de outros projetos.
+#
+# POR QUE EXISTE?
+#   Em uma empresa, vários times compartilham o mesmo cluster.
+#   Namespaces evitam conflitos de nomes e permitem aplicar políticas
+#   (como limites de recursos) por projeto/time.
+#
+# QUANDO USAR?
+#   - Sempre. Mesmo em projetos pessoais, evite usar o namespace "default".
+#   - Separe ambientes: dev, staging, production.
+#   - Separe times/projetos: time-pagamentos, time-frontend.
+# =============================================================================
+apiVersion: v1              # Versão da API do Kubernetes para Namespaces
+kind: Namespace             # Tipo do recurso
+metadata:
+  name: todo-app            # Nome do namespace (usado em todos os outros manifests)
+  labels:                   # Labels: pares chave-valor para organização
+    app: todo               # Identifica que este namespace pertence ao app "todo"
+    project: k8s-tutorial   # Identifica o projeto

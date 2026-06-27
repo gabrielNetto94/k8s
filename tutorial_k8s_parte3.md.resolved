@@ -1,0 +1,589 @@
+# 🚀 Kubernetes na Prática — Parte 3: kubectl, Operações e Troubleshooting
+
+---
+
+## 9. Referência Completa do kubectl
+
+### 9.1 kubectl apply — Criar ou atualizar recursos
+
+**Para que serve?** Aplica um manifest YAML ao cluster. Se o recurso não existe, cria. Se existe, atualiza.
+
+```bash
+# Aplicar um arquivo
+kubectl apply -f k8s/06-backend.yaml
+
+# Aplicar todos os arquivos de uma pasta
+kubectl apply -f k8s/
+
+# Aplicar com output detalhado
+kubectl apply -f k8s/06-backend.yaml -v=6
+
+# Dry-run (ver o que seria feito sem aplicar)
+kubectl apply -f k8s/06-backend.yaml --dry-run=client
+```
+
+### 9.2 kubectl get — Listar recursos
+
+**Para que serve?** Lista recursos do cluster. O comando mais usado no dia a dia.
+
+```bash
+# Listar Pods do namespace todo-app
+kubectl get pods -n todo-app
+
+# Listar com mais detalhes (-o wide mostra IP e nó)
+kubectl get pods -n todo-app -o wide
+
+# Listar todos os tipos de recursos
+kubectl get all -n todo-app
+
+# Listar por label
+kubectl get pods -n todo-app -l component=backend
+
+# Listar em formato YAML (ver a configuração completa)
+kubectl get pod backend-xxx -n todo-app -o yaml
+
+# Listar em formato JSON
+kubectl get pods -n todo-app -o json
+
+# Watch: atualização em tempo real
+kubectl get pods -n todo-app -w
+
+# Listar PVCs
+kubectl get pvc -n todo-app
+
+# Listar Services
+kubectl get svc -n todo-app
+
+# Listar Ingress
+kubectl get ingress -n todo-app
+
+# Listar ConfigMaps e Secrets
+kubectl get configmaps,secrets -n todo-app
+```
+
+### 9.3 kubectl describe — Detalhes de um recurso
+
+**Para que serve?** Mostra informações detalhadas sobre um recurso, incluindo **Eventos**. Essencial para debugging.
+
+```bash
+# Descrever um Pod (mostra eventos, condições, containers)
+kubectl describe pod backend-xxx-yyy -n todo-app
+
+# Descrever um Deployment
+kubectl describe deployment backend -n todo-app
+
+# Descrever um Service (mostra Endpoints — IPs dos Pods conectados)
+kubectl describe svc backend-service -n todo-app
+
+# Descrever um PVC (mostra se está Bound e qual PV usa)
+kubectl describe pvc postgres-pvc -n todo-app
+
+# Descrever um Nó (mostra recursos disponíveis e Pods alocados)
+kubectl describe node minikube
+```
+
+**O que procurar no output:**
+```
+Events:
+  Type     Reason     Age   Message
+  ----     ------     ----  -------
+  Normal   Scheduled  1m    Assigned to node minikube
+  Normal   Pulling    1m    Pulling image "todo-backend:latest"
+  Normal   Created    1m    Created container backend
+  Normal   Started    1m    Started container backend
+  Warning  Unhealthy  30s   Readiness probe failed  ← PROBLEMA!
+```
+
+### 9.4 kubectl logs — Ver logs de containers
+
+**Para que serve?** Exibe os logs (stdout/stderr) de um container dentro de um Pod.
+
+```bash
+# Logs do Pod
+kubectl logs backend-xxx-yyy -n todo-app
+
+# Logs em tempo real (follow)
+kubectl logs -f backend-xxx-yyy -n todo-app
+
+# Últimas 50 linhas
+kubectl logs --tail=50 backend-xxx-yyy -n todo-app
+
+# Logs da última hora
+kubectl logs --since=1h backend-xxx-yyy -n todo-app
+
+# Logs de um container anterior (que crashou)
+kubectl logs backend-xxx-yyy -n todo-app --previous
+
+# Logs de TODOS os Pods de um Deployment
+kubectl logs deployment/backend -n todo-app
+
+# Logs de todos os Pods com uma label
+kubectl logs -l component=backend -n todo-app
+```
+
+### 9.5 kubectl exec — Executar comandos dentro de um Pod
+
+**Para que serve?** Abre um shell ou executa um comando dentro de um container rodando.
+
+```bash
+# Abrir shell interativo
+kubectl exec -it backend-xxx-yyy -n todo-app -- /bin/sh
+
+# Executar um comando específico
+kubectl exec backend-xxx-yyy -n todo-app -- env
+
+# Testar conectividade com o banco
+kubectl exec backend-xxx-yyy -n todo-app -- \
+  sh -c 'wget -qO- http://localhost:8080/healthz'
+
+# Acessar o PostgreSQL
+kubectl exec -it postgres-xxx -n todo-app -- \
+  psql -U postgres -d tododb
+
+# Dentro do psql:
+#   \dt           → listar tabelas
+#   SELECT * FROM todos;
+#   \q            → sair
+
+# Acessar o Redis
+kubectl exec -it redis-xxx -n todo-app -- redis-cli
+# Dentro do redis-cli:
+#   KEYS *        → listar chaves
+#   GET todos:all → ver cache
+#   QUIT          → sair
+```
+
+### 9.6 kubectl delete — Remover recursos
+
+**Para que serve?** Remove recursos do cluster.
+
+```bash
+# Deletar um Pod (o Deployment cria outro automaticamente!)
+kubectl delete pod backend-xxx-yyy -n todo-app
+
+# Deletar um Deployment (e todos os seus Pods)
+kubectl delete deployment backend -n todo-app
+
+# Deletar por arquivo
+kubectl delete -f k8s/06-backend.yaml
+
+# Deletar TUDO no namespace
+kubectl delete all --all -n todo-app
+
+# Deletar o namespace inteiro (cuidado: apaga TUDO dentro)
+kubectl delete namespace todo-app
+
+# Deletar por label
+kubectl delete pods -l component=backend -n todo-app
+```
+
+### 9.7 kubectl port-forward — Túnel local
+
+**Para que serve?** Cria um túnel da sua máquina para um Pod ou Service dentro do cluster. Perfeito para debug.
+
+```bash
+# Forward para um Service
+kubectl port-forward svc/backend-service 8080:8080 -n todo-app
+# Acesse: http://localhost:8080/api/todos
+
+# Forward para um Pod específico
+kubectl port-forward pod/backend-xxx 8080:8080 -n todo-app
+
+# Forward para o PostgreSQL (útil para conectar com ferramentas locais)
+kubectl port-forward svc/postgres-service 5432:5432 -n todo-app
+# Agora: psql -h localhost -U postgres -d tododb
+
+# Forward para o Redis
+kubectl port-forward svc/redis-service 6379:6379 -n todo-app
+# Agora: redis-cli -h localhost
+```
+
+### 9.8 kubectl rollout — Gerenciar atualizações
+
+**Para que serve?** Controla o ciclo de vida das atualizações de Deployments.
+
+```bash
+# Ver status do rollout atual
+kubectl rollout status deployment/backend -n todo-app
+
+# Ver histórico de revisões
+kubectl rollout history deployment/backend -n todo-app
+# REVISION  CHANGE-CAUSE
+# 1         <none>
+# 2         <none>
+
+# Ver detalhes de uma revisão específica
+kubectl rollout history deployment/backend -n todo-app --revision=1
+
+# Fazer rollback para a versão anterior
+kubectl rollout undo deployment/backend -n todo-app
+
+# Fazer rollback para uma revisão específica
+kubectl rollout undo deployment/backend -n todo-app --to-revision=1
+
+# Pausar um rollout (útil para fazer múltiplas mudanças)
+kubectl rollout pause deployment/backend -n todo-app
+
+# Retomar
+kubectl rollout resume deployment/backend -n todo-app
+
+# Reiniciar todos os Pods de um Deployment
+kubectl rollout restart deployment/backend -n todo-app
+```
+
+### 9.9 kubectl scale — Escalar réplicas
+
+**Para que serve?** Altera o número de réplicas de um Deployment em tempo real.
+
+```bash
+# Escalar backend para 5 réplicas
+kubectl scale deployment/backend --replicas=5 -n todo-app
+
+# Verificar
+kubectl get pods -n todo-app -l component=backend
+# backend-xxx-aaa   1/1   Running   0   10m
+# backend-xxx-bbb   1/1   Running   0   10m
+# backend-xxx-ccc   1/1   Running   0   5s  ← novo
+# backend-xxx-ddd   1/1   Running   0   5s  ← novo
+# backend-xxx-eee   1/1   Running   0   5s  ← novo
+
+# Escalar para baixo
+kubectl scale deployment/backend --replicas=2 -n todo-app
+```
+
+---
+
+## 10. Operações do Dia a Dia
+
+### 10.1 Aumentar Réplicas do Backend
+
+```bash
+# Situação: tráfego aumentou, preciso de mais instâncias
+kubectl scale deployment/backend --replicas=5 -n todo-app
+
+# Verificar que os novos Pods estão Ready
+kubectl get pods -n todo-app -l component=backend -w
+
+# Ver que o Service distribui tráfego entre todas as réplicas
+kubectl describe svc backend-service -n todo-app
+# Endpoints: 10.244.0.5:8080, 10.244.0.6:8080, 10.244.0.7:8080, ...
+```
+
+```
+ANTES (2 réplicas)               DEPOIS (5 réplicas)
+
+┌─────────────┐                ┌─────────────┐
+│ backend-svc │                │ backend-svc │
+└──────┬──────┘                └──────┬──────┘
+       │                              │
+   ┌───┴───┐              ┌───┬───┬───┴───┬───┐
+   ▼       ▼              ▼   ▼   ▼       ▼   ▼
+ Pod 1   Pod 2          Pod1 Pod2 Pod3  Pod4 Pod5
+```
+
+### 10.2 Atualizar a Imagem do Backend
+
+```bash
+# 1. Faça as alterações no código
+# 2. Rebuild a imagem (dentro do contexto Minikube!)
+eval $(minikube docker-env)
+docker build -t todo-backend:v2 ./backend
+
+# 3. Atualize o Deployment para usar a nova tag
+kubectl set image deployment/backend \
+  backend=todo-backend:v2 \
+  -n todo-app
+
+# 4. Acompanhe o rolling update
+kubectl rollout status deployment/backend -n todo-app
+# Waiting for deployment "backend" rollout to finish:
+#   1 out of 2 new replicas have been updated...
+#   2 out of 2 new replicas have been updated...
+# deployment "backend" successfully rolled out
+```
+
+**O que acontece internamente:**
+```
+Tempo 0:  ReplicaSet-v1: Pod1(v1) Pod2(v1)    ← estado atual
+Tempo 1:  ReplicaSet-v2: Pod3(v2) criando...   ← novo Pod
+Tempo 2:  ReplicaSet-v2: Pod3(v2) ✅ ready     ← novo pronto
+          ReplicaSet-v1: Pod1(v1) removendo...  ← velho saindo
+Tempo 3:  ReplicaSet-v2: Pod3(v2) Pod4(v2)     ← ambos novos
+          ReplicaSet-v1: (vazio)                ← velhos removidos
+```
+
+### 10.3 Fazer Rollback
+
+```bash
+# Se a v2 tem bug, volte para a versão anterior
+kubectl rollout undo deployment/backend -n todo-app
+# deployment.apps/backend rolled back
+
+# Verificar que voltou para v1
+kubectl describe deployment backend -n todo-app | grep Image
+# Image: todo-backend:latest  ← voltou ao original
+
+# Ver o histórico
+kubectl rollout history deployment/backend -n todo-app
+```
+
+### 10.4 Visualizar Logs
+
+```bash
+# Logs de um Pod específico
+kubectl logs -f backend-xxx-aaa -n todo-app
+
+# Saída esperada:
+# 2026/06/27 15:30:00 ✅ Conectado ao PostgreSQL
+# 2026/06/27 15:30:00 ✅ Conectado ao Redis
+# 2026/06/27 15:30:00 ✅ Tabela 'todos' pronta
+# 2026/06/27 15:30:00 🚀 Servidor rodando na porta 8080
+# 2026/06/27 15:30:05 📦 Cache HIT — retornando do Redis
+# 2026/06/27 15:30:35 🔍 Cache MISS — buscando do PostgreSQL
+
+# Logs de todos os backends ao mesmo tempo
+kubectl logs -l component=backend --all-containers -n todo-app -f
+```
+
+### 10.5 Acessar um Pod
+
+```bash
+# Shell interativo no backend
+kubectl exec -it deployment/backend -n todo-app -- /bin/sh
+
+# Testar conectividade do backend ao PostgreSQL
+kubectl exec -it deployment/backend -n todo-app -- \
+  sh -c 'wget -qO- http://localhost:8080/readyz'
+# {"status":"ready"}
+
+# Acessar o banco diretamente
+kubectl exec -it deployment/postgres -n todo-app -- \
+  psql -U postgres -d tododb -c "SELECT * FROM todos;"
+```
+
+### 10.6 Verificar Eventos
+
+```bash
+# Eventos do namespace (últimos 60 minutos por padrão)
+kubectl get events -n todo-app --sort-by='.lastTimestamp'
+
+# Eventos de um Pod específico
+kubectl describe pod backend-xxx -n todo-app | tail -20
+
+# Eventos de todo o cluster
+kubectl get events --all-namespaces --sort-by='.lastTimestamp'
+```
+
+### 10.7 Verificar Consumo de Recursos
+
+```bash
+# NOTA: Precisa do Metrics Server habilitado
+minikube addons enable metrics-server
+
+# Aguarde ~1 minuto para coletar dados, depois:
+
+# Consumo de CPU/Memória dos Pods
+kubectl top pods -n todo-app
+# NAME                        CPU(cores)   MEMORY(bytes)
+# postgres-xxx                15m          45Mi
+# redis-xxx                   5m           10Mi
+# backend-xxx-aaa             3m           20Mi
+# backend-xxx-bbb             3m           18Mi
+# frontend-xxx-aaa            1m           5Mi
+# frontend-xxx-bbb            1m           5Mi
+
+# Consumo dos Nós
+kubectl top nodes
+# NAME       CPU(cores)   CPU%   MEMORY(bytes)   MEMORY%
+# minikube   150m         7%     1200Mi          30%
+```
+
+---
+
+## 11. Depuração de Problemas Comuns
+
+### 11.1 Pod em CrashLoopBackOff
+
+**Sintoma:** O Pod inicia, crasha, reinicia, crasha de novo...
+
+```bash
+# Verificar o status
+kubectl get pods -n todo-app
+# backend-xxx   0/1   CrashLoopBackOff   5   3m
+
+# Ver PORQUÊ crashou — verifique os logs
+kubectl logs backend-xxx -n todo-app --previous
+
+# Ver eventos para mais contexto
+kubectl describe pod backend-xxx -n todo-app
+```
+
+**Causas comuns:**
+- Variável de ambiente faltando
+- Banco de dados inacessível (Service name errado no ConfigMap)
+- Erro no código da aplicação
+- Porta já em uso
+
+### 11.2 Pod em ImagePullBackOff
+
+**Sintoma:** O Pod não consegue baixar a imagem Docker.
+
+```bash
+kubectl get pods -n todo-app
+# backend-xxx   0/1   ImagePullBackOff   0   2m
+
+kubectl describe pod backend-xxx -n todo-app
+# Events:
+#   Warning  Failed  1m  Failed to pull image "todo-backend:latest":
+#            rpc error: ErrImageNeverPull
+```
+
+**Soluções:**
+```bash
+# 1. Verifique se fez o build no contexto do Minikube
+eval $(minikube docker-env)
+docker images | grep todo
+
+# 2. Se a imagem não existe, faça o build novamente
+docker build -t todo-backend:latest ./backend
+
+# 3. Verifique se imagePullPolicy está como "Never" (para imagens locais)
+kubectl get deployment backend -n todo-app -o yaml | grep imagePull
+```
+
+### 11.3 Pod em Pending
+
+**Sintoma:** O Pod está esperando e não começa a rodar.
+
+```bash
+kubectl get pods -n todo-app
+# backend-xxx   0/1   Pending   0   5m
+
+kubectl describe pod backend-xxx -n todo-app
+# Events:
+#   Warning  FailedScheduling  0/1 nodes available:
+#            1 Insufficient cpu, 1 Insufficient memory
+```
+
+**Causas comuns:**
+- Recursos insuficientes no nó (aumente CPUs/memória do Minikube)
+- PVC não consegue ser provisionado
+- Node selector/affinity não encontra nó compatível
+
+```bash
+# Solução: aumente os recursos do Minikube
+minikube stop
+minikube start --cpus=4 --memory=8192
+```
+
+### 11.4 Pod OOMKilled
+
+**Sintoma:** O container foi morto por usar mais memória que o limit.
+
+```bash
+kubectl get pods -n todo-app
+# postgres-xxx   0/1   OOMKilled   3   5m
+
+# Solução: aumente o memory limit
+kubectl edit deployment postgres -n todo-app
+# Altere: limits.memory: "512Mi"
+```
+
+### 11.5 Service não alcança os Pods
+
+```bash
+# Verifique se o Service tem Endpoints
+kubectl describe svc backend-service -n todo-app
+# Endpoints: <none>  ← PROBLEMA! Nenhum Pod conectado
+
+# Verifique se as labels batem
+kubectl get pods -n todo-app --show-labels
+# backend-xxx   app=todo,component=backend
+
+kubectl get svc backend-service -n todo-app -o yaml | grep -A2 selector
+# selector:
+#   app: todo
+#   component: backend  ← deve bater com as labels dos Pods
+```
+
+### 11.6 Checklist de Debug Completo
+
+```bash
+# 1. Status geral
+kubectl get all -n todo-app
+
+# 2. Pods com problemas
+kubectl get pods -n todo-app | grep -v Running
+
+# 3. Logs do Pod problemático
+kubectl logs <pod-name> -n todo-app --previous
+
+# 4. Descrição detalhada
+kubectl describe pod <pod-name> -n todo-app
+
+# 5. Eventos recentes
+kubectl get events -n todo-app --sort-by='.lastTimestamp' | tail -20
+
+# 6. Testar DNS interno
+kubectl exec -it deployment/backend -n todo-app -- \
+  nslookup postgres-service
+
+# 7. Testar conectividade
+kubectl exec -it deployment/backend -n todo-app -- \
+  wget -qO- --timeout=3 http://backend-service:8080/healthz
+```
+
+---
+
+## 12. Limpeza
+
+```bash
+# Remover toda a aplicação
+kubectl delete -f k8s/
+
+# Ou apenas deletar o namespace (remove tudo dentro)
+kubectl delete namespace todo-app
+
+# Parar o Minikube (preserva o cluster)
+minikube stop
+
+# Deletar o Minikube completamente
+minikube delete
+```
+
+---
+
+## 13. Resumo: Docker Compose vs Kubernetes
+
+| Aspecto               | Docker Compose            | Kubernetes                     |
+|------------------------|---------------------------|--------------------------------|
+| Escopo                | Máquina local             | Cluster de múltiplos nós       |
+| Escalamento           | Manual                    | `kubectl scale` ou HPA         |
+| Auto-recuperação      | `restart: always`         | ReplicaSet + Health Checks     |
+| Atualizações          | Rebuild + restart         | Rolling Update (zero downtime) |
+| Configuração          | `.env` / inline           | ConfigMaps + Secrets           |
+| Persistência          | Docker volumes            | PersistentVolumes + PVCs       |
+| Networking            | Rede Docker interna       | Services + DNS + Ingress       |
+| Rollback              | Manual                    | `kubectl rollout undo`         |
+| Monitoramento         | `docker logs`             | Probes + Events + Metrics      |
+| Uso em produção       | ⚠️ Limitado               | ✅ Padrão da indústria         |
+
+---
+
+## 14. Próximos Passos
+
+Depois de dominar os conceitos deste tutorial, explore:
+
+1. **HorizontalPodAutoscaler (HPA)** — Escalar automaticamente baseado em CPU/memória
+2. **Helm** — Gerenciador de pacotes para K8s (como um "apt-get" para manifests)
+3. **Kustomize** — Customizar manifests para diferentes ambientes (dev/staging/prod)
+4. **NetworkPolicies** — Firewall entre Pods (ex: só o backend acessa o DB)
+5. **RBAC** — Controle de acesso (quem pode fazer o quê no cluster)
+6. **StatefulSets** — Para aplicações stateful (melhor que Deployment para DBs)
+7. **CI/CD** — GitHub Actions / GitLab CI deployando automaticamente no K8s
+8. **Service Mesh** — Istio / Linkerd para observabilidade e segurança avançada
+
+---
+
+> [!TIP]
+> **Parabéns!** 🎉 Ao completar este tutorial, você aprendeu os conceitos fundamentais que um engenheiro usa no dia a dia com Kubernetes. A prática constante é o que solidifica o conhecimento — experimente quebrar coisas, mudar configs, e depurar problemas. É assim que se aprende de verdade!

@@ -1,0 +1,419 @@
+# 🚀 Kubernetes na Prática — Parte 2: Migração para Kubernetes
+
+> Continuação do tutorial. Aqui migramos a aplicação do Docker Compose para Kubernetes, explicando cada manifest em detalhes.
+
+---
+
+## 8. Migração para Kubernetes — Passo a Passo
+
+### 8.1 Preparando o Minikube
+
+```bash
+# 1. Certifique-se que o Minikube está rodando
+minikube start --driver=docker --cpus=2 --memory=4096
+
+# 2. Habilite o addon Ingress (necessário para o recurso Ingress)
+minikube addons enable ingress
+
+# 3. IMPORTANTE: Configure o Docker para usar o daemon do Minikube
+#    Isso faz com que as imagens buildadas fiquem disponíveis para o cluster
+#    sem precisar de um registry externo
+eval $(minikube docker-env)
+
+# 4. Build das imagens dentro do contexto do Minikube
+cd /home/gabriel/Desktop/k8s
+docker build -t todo-backend:latest ./backend
+docker build -t todo-frontend:latest ./frontend
+
+# Verifique que as imagens existem no Minikube
+docker images | grep todo
+# todo-backend    latest    abc123    ...
+# todo-frontend   latest    def456    ...
+```
+
+> [!WARNING]
+> O comando `eval $(minikube docker-env)` redireciona o Docker CLI para o daemon do Minikube. **Cada terminal novo precisa rodar este comando.** Sem isso, o K8s não encontra suas imagens locais.
+
+### 8.2 Ordem de Aplicação dos Manifests
+
+A ordem importa! Dependências devem existir antes de quem as usa.
+
+```
+00-namespace.yaml        ← Namespace (tudo depende dele)
+01-configmap.yaml        ← ConfigMap (Pods precisam das configs)
+02-secret.yaml           ← Secret (Pods precisam das senhas)
+03-postgres-pvc.yaml     ← PVC (PostgreSQL precisa do volume)
+04-postgres.yaml         ← PostgreSQL (Backend depende dele)
+05-redis.yaml            ← Redis (Backend depende dele)
+06-backend.yaml          ← Backend (Frontend depende dele)
+07-frontend-nginx-config.yaml ← ConfigMap do Nginx
+08-frontend.yaml         ← Frontend (Ingress aponta para ele)
+09-ingress.yaml          ← Ingress (ponto de entrada)
+```
+
+### 8.3 Aplicando — Namespace
+
+```bash
+kubectl apply -f k8s/00-namespace.yaml
+# namespace/todo-app created
+```
+
+**Verificando:**
+```bash
+kubectl get namespaces
+# NAME              STATUS   AGE
+# default           Active   10m
+# kube-system       Active   10m
+# todo-app          Active   5s    ← nosso namespace!
+```
+
+### 8.4 Aplicando — ConfigMap
+
+O arquivo [01-configmap.yaml](file:///home/gabriel/Desktop/k8s/k8s/01-configmap.yaml) contém:
+
+```yaml
+apiVersion: v1                  # Versão da API do Kubernetes
+kind: ConfigMap                 # Tipo de recurso
+metadata:
+  name: todo-config             # Nome — usado pelos Pods para referenciar
+  namespace: todo-app           # Vive dentro do nosso namespace
+  labels:
+    app: todo                   # Label para organização
+    component: config
+data:                           # Pares chave-valor de configuração
+  DB_HOST: "postgres-service"   # Nome do Service K8s do PostgreSQL
+  DB_PORT: "5432"
+  DB_NAME: "tododb"
+  REDIS_HOST: "redis-service"   # Nome do Service K8s do Redis
+  REDIS_PORT: "6379"
+  SERVER_PORT: "8080"
+```
+
+> **Perceba**: No Docker Compose usávamos `DB_HOST: "postgres"` (nome do serviço Compose). No K8s usamos `DB_HOST: "postgres-service"` (nome do Service K8s). O **DNS interno do K8s** resolve esses nomes para os IPs dos Pods.
+
+```bash
+kubectl apply -f k8s/01-configmap.yaml
+# configmap/todo-config created
+
+kubectl get configmaps -n todo-app
+# NAME          DATA   AGE
+# todo-config   6      5s
+```
+
+### 8.5 Aplicando — Secret
+
+O arquivo [02-secret.yaml](file:///home/gabriel/Desktop/k8s/k8s/02-secret.yaml):
+
+```yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: todo-secret
+  namespace: todo-app
+type: Opaque                    # Tipo genérico de Secret
+data:
+  DB_USER: cG9zdGdyZXM=        # "postgres" em Base64
+  DB_PASSWORD: cG9zdGdyZXM=    # "postgres" em Base64
+```
+
+**Para gerar Base64:**
+```bash
+echo -n "postgres" | base64
+# cG9zdGdyZXM=
+
+# Para decodificar:
+echo "cG9zdGdyZXM=" | base64 -d
+# postgres
+```
+
+```bash
+kubectl apply -f k8s/02-secret.yaml
+# secret/todo-secret created
+```
+
+### 8.6 Aplicando — PersistentVolumeClaim
+
+O arquivo [03-postgres-pvc.yaml](file:///home/gabriel/Desktop/k8s/k8s/03-postgres-pvc.yaml):
+
+```yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: postgres-pvc
+  namespace: todo-app
+spec:
+  accessModes:
+    - ReadWriteOnce             # Apenas um nó pode montar para escrita
+  resources:
+    requests:
+      storage: 1Gi              # Solicita 1GB de armazenamento
+```
+
+```bash
+kubectl apply -f k8s/03-postgres-pvc.yaml
+# persistentvolumeclaim/postgres-pvc created
+
+kubectl get pvc -n todo-app
+# NAME           STATUS   VOLUME     CAPACITY   ACCESS MODES   AGE
+# postgres-pvc   Bound    pvc-xxx    1Gi        RWO            5s
+```
+
+> O status `Bound` significa que o Minikube provisionou um PV automaticamente.
+
+### 8.7 Aplicando — PostgreSQL
+
+O arquivo [04-postgres.yaml](file:///home/gabriel/Desktop/k8s/k8s/04-postgres.yaml) contém um Deployment + Service.
+
+**Deployment — Principais campos explicados:**
+
+```yaml
+spec:
+  replicas: 1                   # Apenas 1 réplica (banco não escala fácil)
+  selector:
+    matchLabels:                # "Gerencie Pods que tenham estas labels"
+      app: todo
+      component: database
+  template:
+    metadata:
+      labels:                   # Labels do Pod — DEVEM bater com selector
+        app: todo
+        component: database
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:16-alpine
+          env:
+            - name: POSTGRES_DB
+              valueFrom:
+                configMapKeyRef:      # Busca valor do ConfigMap
+                  name: todo-config
+                  key: DB_NAME
+            - name: POSTGRES_USER
+              valueFrom:
+                secretKeyRef:         # Busca valor do Secret
+                  name: todo-secret
+                  key: DB_USER
+          volumeMounts:
+            - name: postgres-storage
+              mountPath: /var/lib/postgresql/data  # Dados do PG
+          resources:
+            requests: { memory: "128Mi", cpu: "100m" }
+            limits:   { memory: "256Mi", cpu: "250m" }
+          livenessProbe:              # "Está vivo?" → reinicia se falhar
+            exec:
+              command: [pg_isready, -U, postgres]
+          readinessProbe:             # "Está pronto?" → remove do Service
+            exec:
+              command: [pg_isready, -U, postgres]
+      volumes:
+        - name: postgres-storage
+          persistentVolumeClaim:
+            claimName: postgres-pvc   # Conecta ao PVC criado antes
+```
+
+**Service:**
+```yaml
+spec:
+  type: ClusterIP               # Só acessível dentro do cluster
+  selector:                     # "Envie tráfego para Pods com estas labels"
+    app: todo
+    component: database
+  ports:
+    - port: 5432                # Porta do Service (outros Pods usam esta)
+      targetPort: 5432          # Porta do container
+```
+
+```bash
+kubectl apply -f k8s/04-postgres.yaml
+# deployment.apps/postgres created
+# service/postgres-service created
+
+# Aguarde o Pod ficar Ready
+kubectl get pods -n todo-app -w
+# NAME                        READY   STATUS    RESTARTS   AGE
+# postgres-xxx-yyy            1/1     Running   0          30s
+```
+
+### 8.8 Aplicando — Redis
+
+```bash
+kubectl apply -f k8s/05-redis.yaml
+# deployment.apps/redis created
+# service/redis-service created
+
+kubectl get pods -n todo-app
+# NAME                        READY   STATUS    RESTARTS   AGE
+# postgres-xxx-yyy            1/1     Running   0          1m
+# redis-xxx-yyy               1/1     Running   0          10s
+```
+
+### 8.9 Aplicando — Backend
+
+```bash
+kubectl apply -f k8s/06-backend.yaml
+# deployment.apps/backend created
+# service/backend-service created
+
+# O backend tem 2 réplicas:
+kubectl get pods -n todo-app
+# NAME                        READY   STATUS    RESTARTS   AGE
+# postgres-xxx                1/1     Running   0          2m
+# redis-xxx                   1/1     Running   0          1m
+# backend-xxx-aaa             1/1     Running   0          15s
+# backend-xxx-bbb             1/1     Running   0          15s
+```
+
+### 8.10 Aplicando — Frontend (ConfigMap + Deployment)
+
+```bash
+# Primeiro o ConfigMap do Nginx (com o proxy correto para K8s)
+kubectl apply -f k8s/07-frontend-nginx-config.yaml
+
+# Depois o Frontend
+kubectl apply -f k8s/08-frontend.yaml
+# deployment.apps/frontend created
+# service/frontend-service created
+```
+
+> [!NOTE]
+> O ConfigMap `nginx-config` é montado como arquivo dentro do Pod do frontend. O campo `subPath: default.conf` monta apenas aquele arquivo, sem substituir a pasta inteira.
+
+### 8.11 Aplicando — Ingress
+
+```bash
+kubectl apply -f k8s/09-ingress.yaml
+# ingress.networking.k8s.io/todo-ingress created
+```
+
+**Configurando acesso via host:**
+```bash
+# Descubra o IP do Minikube
+minikube ip
+# 192.168.49.2
+
+# Adicione ao /etc/hosts
+echo "$(minikube ip) todo.local" | sudo tee -a /etc/hosts
+```
+
+### 8.12 Aplicação Completa — Script de Deploy
+
+Para aplicar tudo de uma vez:
+
+```bash
+# Aplica TODOS os manifests na ordem dos nomes dos arquivos
+kubectl apply -f k8s/
+
+# Ou um por um para ver cada etapa:
+for f in k8s/*.yaml; do
+  echo "Aplicando: $f"
+  kubectl apply -f "$f"
+  sleep 2
+done
+```
+
+### 8.13 Verificando Tudo
+
+```bash
+# Ver todos os recursos no namespace
+kubectl get all -n todo-app
+
+# Resultado esperado:
+# NAME                            READY   STATUS    RESTARTS   AGE
+# pod/postgres-xxx                1/1     Running   0          5m
+# pod/redis-xxx                   1/1     Running   0          4m
+# pod/backend-xxx-aaa             1/1     Running   0          3m
+# pod/backend-xxx-bbb             1/1     Running   0          3m
+# pod/frontend-xxx-aaa            1/1     Running   0          2m
+# pod/frontend-xxx-bbb            1/1     Running   0          2m
+#
+# NAME                       TYPE        CLUSTER-IP    PORT(S)
+# service/postgres-service   ClusterIP   10.96.0.11    5432/TCP
+# service/redis-service      ClusterIP   10.96.0.12    6379/TCP
+# service/backend-service    ClusterIP   10.96.0.13    8080/TCP
+# service/frontend-service   NodePort    10.96.0.14    80:30080/TCP
+#
+# NAME                       READY   UP-TO-DATE   AVAILABLE   AGE
+# deployment/postgres        1/1     1            1           5m
+# deployment/redis           1/1     1            1           4m
+# deployment/backend         2/2     2            2           3m
+# deployment/frontend        2/2     2            2           2m
+```
+
+### 8.14 Acessando a Aplicação
+
+**Opção 1: Via NodePort (mais simples)**
+```bash
+minikube service frontend-service -n todo-app
+# Abre o navegador automaticamente
+```
+
+**Opção 2: Via Ingress**
+```bash
+# Após configurar /etc/hosts com todo.local
+# Acesse: http://todo.local
+```
+
+**Opção 3: Via port-forward (debug)**
+```bash
+# Forward direto para o backend
+kubectl port-forward svc/backend-service 8080:8080 -n todo-app
+
+# Em outro terminal, teste:
+curl http://localhost:8080/api/todos
+```
+
+### 8.15 Diagrama Final — Tudo no Cluster
+
+```
+                            ┌─────────────────┐
+                            │    Usuário       │
+                            │  (navegador)     │
+                            └────────┬────────┘
+                                     │
+                            ┌────────▼────────┐
+                            │    Ingress       │
+                            │  todo.local      │
+                            └────────┬────────┘
+                                     │
+                            ┌────────▼────────┐
+                            │   frontend-svc   │
+                            │   (NodePort)     │
+                            └────────┬────────┘
+                                     │
+                         ┌───────────┴──────────┐
+                         ▼                      ▼
+                   ┌──────────┐          ┌──────────┐
+                   │Frontend-1│          │Frontend-2│
+                   │ Nginx    │          │ Nginx    │
+                   └─────┬────┘          └────┬─────┘
+                         │     /api/*         │
+                         └──────────┬─────────┘
+                                    ▼
+                          ┌─────────────────┐
+                          │  backend-svc    │
+                          │  (ClusterIP)    │
+                          └────────┬────────┘
+                                   │
+                       ┌───────────┴──────────┐
+                       ▼                      ▼
+                 ┌──────────┐          ┌──────────┐
+                 │Backend-1 │          │Backend-2 │
+                 │  Go API  │          │  Go API  │
+                 └──┬───┬───┘          └──┬───┬───┘
+                    │   │                 │   │
+          ┌─────────┘   └─────┬───────────┘   │
+          ▼                   ▼               │
+   ┌─────────────┐    ┌─────────────┐        │
+   │postgres-svc │    │ redis-svc   │◄───────┘
+   │ (ClusterIP) │    │ (ClusterIP) │
+   └──────┬──────┘    └──────┬──────┘
+          ▼                  ▼
+   ┌─────────────┐    ┌─────────────┐
+   │ PostgreSQL  │    │    Redis    │
+   │  + PVC 1Gi  │    │   (cache)  │
+   └─────────────┘    └─────────────┘
+```
+
+---
+
+Veja a **Parte 3** para: referência completa do kubectl, operações do dia a dia, e troubleshooting.

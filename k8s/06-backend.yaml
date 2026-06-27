@@ -1,0 +1,131 @@
+# =============================================================================
+# Deployment + Service: Backend (Go API)
+# =============================================================================
+#
+# O backend é o componente mais interessante para Kubernetes porque:
+#   1. É stateless (não guarda estado local) → pode ter MÚLTIPLAS réplicas
+#   2. Precisa de health checks HTTP (liveness + readiness)
+#   3. Consome configuração de ConfigMap e Secret
+#   4. É o candidato ideal para rolling updates e rollbacks
+#
+# RÉPLICAS:
+#   Diferente do banco de dados (1 réplica), o backend pode escalar
+#   horizontalmente. Se há muito tráfego, basta aumentar o número de réplicas.
+#   O Service distribui o tráfego entre todas as réplicas automaticamente.
+#
+#   ┌─────────────┐
+#   │   Service   │──────► Pod (réplica 1)
+#   │ backend-svc │──────► Pod (réplica 2)
+#   │             │──────► Pod (réplica 3)
+#   └─────────────┘
+# =============================================================================
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: backend
+  namespace: todo-app
+  labels:
+    app: todo
+    component: backend
+spec:
+  replicas: 2                             # 2 réplicas para alta disponibilidade
+                                          # Se um Pod morre, o outro continua servindo
+  selector:
+    matchLabels:
+      app: todo
+      component: backend
+
+  # --- Estratégia de Atualização ---
+  # RollingUpdate: atualiza Pods gradualmente (sem downtime)
+  # O Kubernetes cria novos Pods com a imagem nova e remove os antigos.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1                         # Pode criar 1 Pod extra durante update
+      maxUnavailable: 0                   # NUNCA ter 0 Pods disponíveis (zero downtime)
+
+  template:
+    metadata:
+      labels:
+        app: todo
+        component: backend
+    spec:
+      containers:
+        - name: backend
+          image: todo-backend:latest       # Imagem que buildamos localmente
+          imagePullPolicy: Never           # Usa imagem local (Minikube)
+                                           # Em produção: Always ou IfNotPresent
+          ports:
+            - containerPort: 8080
+              name: http
+
+          # --- Variáveis de ambiente ---
+          # envFrom: injeta TODAS as chaves de um ConfigMap/Secret como variáveis
+          envFrom:
+            - configMapRef:
+                name: todo-config         # Todas as chaves do ConfigMap viram env vars
+
+          # env: injeta variáveis específicas de um Secret
+          env:
+            - name: DB_USER
+              valueFrom:
+                secretKeyRef:
+                  name: todo-secret
+                  key: DB_USER
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: todo-secret
+                  key: DB_PASSWORD
+
+          resources:
+            requests:
+              memory: "64Mi"
+              cpu: "50m"
+            limits:
+              memory: "128Mi"
+              cpu: "200m"
+
+          # --- Liveness Probe (HTTP) ---
+          # Diferente do PostgreSQL que usa exec, aqui usamos HTTP GET.
+          # O K8s faz um GET /healthz e espera status 200.
+          livenessProbe:
+            httpGet:
+              path: /healthz              # Endpoint implementado no main.go
+              port: 8080
+            initialDelaySeconds: 10       # Espera o binário iniciar
+            periodSeconds: 15             # Verifica a cada 15 segundos
+            failureThreshold: 3           # Reinicia após 3 falhas
+
+          # --- Readiness Probe (HTTP) ---
+          # GET /readyz verifica se o backend consegue conectar ao DB e Redis.
+          # Só recebe tráfego quando estiver "ready".
+          readinessProbe:
+            httpGet:
+              path: /readyz               # Endpoint que verifica DB + Redis
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            failureThreshold: 3           # Remove do Service após 3 falhas
+
+---
+
+apiVersion: v1
+kind: Service
+metadata:
+  name: backend-service                   # DNS: backend-service
+  namespace: todo-app
+  labels:
+    app: todo
+    component: backend
+spec:
+  type: ClusterIP                         # ClusterIP: o frontend (Nginx) acessa internamente
+  selector:
+    app: todo
+    component: backend
+  ports:
+    - port: 8080                          # Porta do Service
+      targetPort: 8080                    # Porta do container
+      protocol: TCP
+      name: http
